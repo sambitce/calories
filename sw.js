@@ -1,6 +1,6 @@
 // Keeps the app working offline. Serves the saved copy instantly and refreshes it in the background,
 // so a new version appears the next time the app is opened.
-const CACHE = 'calories-v2';
+const CACHE = 'calories-v3';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.json', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

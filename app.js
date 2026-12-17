@@ -6,7 +6,7 @@
    ============================================================ */
 
 const STORE_KEY = 'calories.v1';
-const APP_VERSION = '1.1';
+const APP_VERSION = '1.2';
 const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KG_PER_LB = 0.45359237;
 const OZ_G = 28.3495;
@@ -313,8 +313,11 @@ VIEWS.settings = () => {
 
   <h2>Food database</h2>
   <div class="card">
-    <p class="small muted" style="margin-top:0">Search uses Open Food Facts (packaged foods, barcodes) and USDA FoodData Central (basic foods like “banana” or “cooked rice”).
-      USDA works without a key but is rate-limited; a free personal key from api.data.gov avoids that.</p>
+    <p class="small muted" style="margin-top:0">Foods come from USDA FoodData Central (basic foods, plus brand-name products supplied by manufacturers)
+      and Open Food Facts (a shared, worldwide database, used when USDA doesn't have a barcode). Foods you create or correct always come first.</p>
+    <p class="small muted">${S.usdaKey ? '✓ Your USDA key is saved.' : `<b>Get your free USDA key</b> (about 2 minutes): sign up at
+      <a href="https://fdc.nal.usda.gov/api-key-signup" target="_blank" rel="noopener">fdc.nal.usda.gov/api-key-signup</a>, then paste the key from the email here.
+      Without it, the app shares a test key limited to about 30 lookups an hour.`}</p>
     <form id="usdaform" class="row">
       <input type="text" name="key" placeholder="USDA API key (optional)" value="${esc(S.usdaKey)}" autocomplete="off" autocapitalize="off" spellcheck="false">
       <button class="btn" type="submit">Save</button>
@@ -377,11 +380,15 @@ function renderResults() {
 
   if (addCtx.loading) html += `<div class="empty"><span class="spinner"></span> Searching food databases…</div>`;
   else if (addCtx.online) {
-    const { off, usda, offErr, usdaErr } = addCtx.online;
+    const { off, usda, offErr, usdaErr, brand, brandErr } = addCtx.online;
+    const keyHint = !S.usdaKey && /too many/.test(`${usdaErr} ${brandErr}`) ? ' Add your free USDA key in Settings to fix this.' : '';
     html += `<h2>Basic foods (USDA)</h2>`;
     html += usda && usda.length ? `<div class="list">${usda.map(f => item(f)).join('')}</div>`
-      : `<div class="empty">${usdaErr ? 'USDA search failed: ' + esc(usdaErr) : 'No matches.'}</div>`;
-    html += `<h2>Packaged foods (Open Food Facts)</h2>`;
+      : `<div class="empty">${usdaErr ? 'USDA search failed: ' + esc(usdaErr) + keyHint : 'No matches.'}</div>`;
+    html += `<h2>Brand-name foods (USDA, from manufacturers)</h2>`;
+    html += brand && brand.length ? `<div class="list">${brand.map(f => item(f)).join('')}</div>`
+      : `<div class="empty">${brandErr ? 'USDA search failed: ' + esc(brandErr) + keyHint : 'No matches.'}</div>`;
+    html += `<h2>More packaged foods (Open Food Facts)</h2>`;
     html += off && off.length ? `<div class="list">${off.map(f => item(f)).join('')}</div>`
       : `<div class="empty">${offErr ? 'Open Food Facts search failed: ' + esc(offErr) : 'No matches.'}</div>`;
   } else if (q) {
@@ -396,13 +403,11 @@ async function searchOnline() {
   const q = addCtx.q.trim(); if (!q) return;
   const token = ++addCtx.token;
   addCtx.loading = true; addCtx.online = null; renderResults();
-  const [off, usda] = await Promise.allSettled([searchOFF(q), searchUSDA(q)]);
+  const [off, usda, brand] = await Promise.allSettled([searchOFF(q), searchUSDA(q), searchUSDABranded(q)]);
   if (!addCtx || addCtx.token !== token) return;
   addCtx.loading = false;
-  addCtx.online = {
-    off: off.status === 'fulfilled' ? off.value : null, offErr: off.status === 'rejected' ? off.reason.message : null,
-    usda: usda.status === 'fulfilled' ? usda.value : null, usdaErr: usda.status === 'rejected' ? usda.reason.message : null,
-  };
+  const val = r => (r.status === 'fulfilled' ? r.value : null), err = r => (r.status === 'rejected' ? r.reason.message : null);
+  addCtx.online = { off: val(off), offErr: err(off), usda: val(usda), usdaErr: err(usda), brand: val(brand), brandErr: err(brand) };
   renderResults();
 }
 
@@ -454,28 +459,78 @@ function fromOFF(p) {
   return null;
 }
 
+const usdaURL = (q, types, size) => `https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(S.usdaKey || 'DEMO_KEY')}`
+  + `&query=${encodeURIComponent(q)}&pageSize=${size}&dataType=${encodeURIComponent(types)}`;
 async function searchUSDA(q) {
-  const key = S.usdaKey || 'DEMO_KEY';
-  const types = encodeURIComponent('Foundation,SR Legacy,Survey (FNDDS)');
-  const r = await fetchJSON(`https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(q)}&pageSize=20&dataType=${types}`);
+  const r = await fetchJSON(usdaURL(q, 'Foundation,SR Legacy,Survey (FNDDS)', 20));
   return (r.foods || []).map(fromUSDA).filter(Boolean);
 }
-function fromUSDA(f) {
+async function searchUSDABranded(q) {
+  const r = await fetchJSON(usdaURL(q, 'Branded', 50));
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const seen = new Set();
+  return (r.foods || []).map(fromUSDABranded).filter(Boolean)
+    .filter(f => { const k = `${f.brand}|${f.name}|${r0(f.per.kcal * 100)}`.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; })
+    .map(f => {
+      // Rank: brand matches first, then name matches.
+      const brand = f.brand.toLowerCase(), name = f.name.toLowerCase();
+      const score = words.reduce((t, w) => t + (brand.includes(w) ? 2 : 0) + (name.includes(w) ? 1 : 0), 0);
+      return { f, score };
+    })
+    .sort((x, y) => y.score - x.score).slice(0, 25).map(x => x.f);
+}
+// USDA names brand products in ALL CAPS; make them easier to read.
+const tidyName = s => {
+  s = String(s || '').trim();
+  return s && s === s.toUpperCase() ? s.toLowerCase().replace(/(^|[\s(\/-])([a-z])/g, (m, a, b) => a + b.toUpperCase()) : s;
+};
+function usdaNutrients(f) {
   const nutr = f.foodNutrients || [];
   const get = ids => { for (const id of ids) { const x = nutr.find(n => String(n.nutrientNumber) === id && n.value != null); if (x) return x.value; } return null; };
   let k = get(['208', '958', '957']);
   if (k == null) { const kj = get(['268']); if (kj != null) k = kj / 4.184; }
   if (k == null) return null;
+  return { kcal: k / 100, p: (get(['203']) || 0) / 100, c: (get(['205']) || 0) / 100, f: (get(['204']) || 0) / 100 };
+}
+function fromUSDA(f) {
+  const per = usdaNutrients(f); if (!per) return null;
   return {
-    src: 'usda', fdcId: f.fdcId, name: f.description, brand: 'USDA',
-    per: { kcal: k / 100, p: (get(['203']) || 0) / 100, c: (get(['205']) || 0) / 100, f: (get(['204']) || 0) / 100 },
+    src: 'usda', fdcId: f.fdcId, name: f.description, brand: 'USDA', per,
     units: [{ label: '100 g', mult: 100 }, { label: 'g', mult: 1 }, { label: 'oz', mult: OZ_G }],
   };
+}
+// Brand-name products: data supplied by the manufacturers. Values are per 100 g (or per 100 ml for drinks).
+function fromUSDABranded(f) {
+  const per = usdaNutrients(f); if (!per) return null;
+  const liquid = /^(ml|mlt)$/i.test(f.servingSizeUnit || '');
+  const u = liquid ? 'ml' : 'g';
+  const size = num(f.servingSize);
+  const units = [];
+  if (size > 0 && size <= 2000) {
+    const hh = String(f.householdServingFullText || '').trim();
+    units.push({ label: hh ? `${hh.toLowerCase()} (${r1(size)} ${u})` : `serving (${r1(size)} ${u})`, mult: size });
+  }
+  units.push({ label: `100 ${u}`, mult: 100 }, { label: u, mult: 1 },
+    liquid ? { label: 'fl oz', mult: 29.5735 } : { label: 'oz', mult: OZ_G });
+  return {
+    src: 'usda', fdcId: f.fdcId, code: f.gtinUpc || '',
+    name: tidyName(f.description), brand: tidyName(f.brandName || f.brandOwner || ''), per, units,
+  };
+}
+async function lookupUSDABarcode(code) {
+  const norm = c => String(c || '').replace(/^0+/, '');
+  const r = await fetchJSON(usdaURL(norm(code), 'Branded', 10));
+  const hit = (r.foods || []).find(f => norm(f.gtinUpc) === norm(code));
+  return hit ? fromUSDABranded(hit) : null;
 }
 
 async function lookupBarcode(code) {
   const norm = c => String(c || '').replace(/^0+/, '');
   const mine = S.foods.find(f => f.code && norm(f.code) === norm(code)); if (mine) return mine;
+  try {
+    const usda = await lookupUSDABarcode(code);
+    if (usda) return usda;
+  } catch (e) { console.warn('USDA barcode lookup failed', e); }
   try {
     const r = await fetchJSON(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json?fields=${OFF_FIELDS}`);
     return r && r.product ? fromOFF({ ...r.product, code }) : null;
@@ -890,7 +945,7 @@ const FORMS = {
     p.setup = true;
     save(); render(); toast(`Saved — your budget is ${budget()} cal/day`);
   },
-  usdaform: f => { S.usdaKey = String(new FormData(f).get('key') || '').trim(); save(); toast('Saved'); },
+  usdaform: f => { S.usdaKey = String(new FormData(f).get('key') || '').trim(); save(); render(); toast(S.usdaKey ? 'USDA key saved' : 'USDA key removed'); },
 };
 document.addEventListener('submit', e => {
   const fn = FORMS[e.target.id]; if (!fn) return;
