@@ -6,7 +6,7 @@
    ============================================================ */
 
 const STORE_KEY = 'calories.v1';
-const APP_VERSION = '1.0';
+const APP_VERSION = '1.1';
 const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KG_PER_LB = 0.45359237;
 const OZ_G = 28.3495;
@@ -444,7 +444,7 @@ function fromOFF(p) {
   const base = { src: 'off', code: p.code, name, brand };
   if (k100 != null) {
     const units = [];
-    if (sq > 0) units.push({ label: `serving (${p.serving_size || sq + ' g'})`, mult: sq });
+    if (sq > 0 && sq <= 1000) units.push({ label: `serving (${p.serving_size || sq + ' g'})`, mult: sq });
     units.push({ label: '100 g', mult: 100 }, { label: 'g', mult: 1 }, { label: 'oz', mult: OZ_G });
     return { ...base, per: { kcal: k100 / 100, p: (num(n.proteins_100g) || 0) / 100, c: (num(n.carbohydrates_100g) || 0) / 100, f: (num(n.fat_100g) || 0) / 100 }, units };
   }
@@ -474,7 +474,8 @@ function fromUSDA(f) {
 }
 
 async function lookupBarcode(code) {
-  const mine = S.foods.find(f => f.code === code); if (mine) return mine;
+  const norm = c => String(c || '').replace(/^0+/, '');
+  const mine = S.foods.find(f => f.code && norm(f.code) === norm(code)); if (mine) return mine;
   try {
     const r = await fetchJSON(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json?fields=${OFF_FIELDS}`);
     return r && r.product ? fromOFF({ ...r.product, code }) : null;
@@ -506,6 +507,7 @@ function openQty(food, { meal, entry = null, from = null, qty = 1, unit = 0 }) {
     <div class="btns">
       <button class="btn block" data-act="saveentry">${entry ? 'Save changes' : 'Add to log'}</button>
       ${entry ? '<button class="btn danger block" data-act="delentry">Delete entry</button>' : ''}
+      ${food.src === 'quick' ? '' : `<button class="btn ghost block" data-act="fixfood">${food.src === 'custom' ? 'Edit this food' : 'Numbers wrong? Fix them to match the label'}</button>`}
     </div>`);
   updatePreview();
 }
@@ -554,12 +556,13 @@ function openQuick() {
 
 /* ---------- custom food form ---------- */
 let foodCtx = null;
-function openFoodForm({ food = null, code = '', then, back = null }) {
+function openFoodForm({ food = null, code = '', then, back = null, prefill = null, note = '' }) {
   foodCtx = { food, then };
-  const f = food || { name: '', brand: '', servingLabel: '1 serving', servingGrams: '', per: { kcal: '', p: '', c: '', f: '' }, code };
+  const f = food || prefill || { name: '', brand: '', servingLabel: '1 serving', servingGrams: '', per: { kcal: '', p: '', c: '', f: '' }, code };
   const v = x => (x === '' || x == null ? '' : r1(x));
   openSheet(`
     ${sheetHead(food ? 'Edit food' : 'New food', back ? `<button class="btn ghost" data-act="${back}">‹ Back</button>` : '', '<button class="btn ghost" data-act="close">Cancel</button>')}
+    ${note ? `<p class="small muted" style="margin-top:0">${esc(note)}</p>` : ''}
     <form id="foodform">
       <label class="field"><span>Name</span><input type="text" name="name" value="${esc(f.name)}" required placeholder="e.g. Mom's chicken curry"></label>
       <label class="field"><span>Brand / note (optional)</span><input type="text" name="brand" value="${esc(f.brand)}"></label>
@@ -588,6 +591,10 @@ function saveFood(form) {
     per: { kcal: num(d.kcal) || 0, p: num(d.p) || 0, c: num(d.c) || 0, f: num(d.f) || 0 },
   };
   f.units = customUnits(f);
+  if (f.code && !foodCtx.food) {
+    const norm = c => String(c || '').replace(/^0+/, '');
+    S.foods = S.foods.filter(x => !(x.code && norm(x.code) === norm(f.code)));
+  }
   const i = S.foods.findIndex(x => x.id === f.id);
   if (i >= 0) S.foods[i] = f; else S.foods.push(f);
   save();
@@ -784,6 +791,26 @@ const ACT = {
     openQty(e.food, { meal: e.meal, entry: e, qty: e.qty, unit: e.unit });
   },
   scan: () => openScanner(),
+  fixfood: () => {
+    const { food, meal, entry } = qCtx;
+    const reopen = f => openQty(f, { meal, entry, from: entry ? null : 'add', qty: 1, unit: 0 });
+    if (food.src === 'custom') {
+      const mine = S.foods.find(x => x.id === food.id) || food;
+      return openFoodForm({ food: mine, then: reopen });
+    }
+    const u = food.units[0], gramBased = food.units.some(x => x.label === 'g');
+    const servingGrams = gramBased && u.label !== 'g' ? u.mult : null;
+    const label = u.label.replace(/^serving \((.*)\)$/, '$1');
+    openFoodForm({
+      prefill: {
+        name: food.name, brand: food.brand === 'USDA' ? '' : food.brand, code: food.code || '',
+        servingLabel: label, servingGrams,
+        per: { kcal: food.per.kcal * u.mult, p: food.per.p * u.mult, c: food.per.c * u.mult, f: food.per.f * u.mult },
+      },
+      note: 'These numbers come from a shared online database and can be wrong. Type in what your package label says. Your version is saved to My Foods, and scanning this barcode will use it from now on.',
+      then: reopen,
+    });
+  },
   quickadd: () => openQuick(),
   newfood: () => openFoodForm({ back: 'backadd', then: f => openQty(f, { meal: addCtx.meal, from: 'add' }) }),
   createfromcode: el => openFoodForm({ code: el.dataset.code, back: 'backadd', then: f => openQty(f, { meal: addCtx.meal, from: 'add' }) }),
